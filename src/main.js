@@ -110,6 +110,45 @@ function resolveToGen1Id(speciesId) {
   return gen1Data[ancestor] ? ancestor : null;
 }
 
+// 누적 토큰은 항상 이 함수로 읽는다 — state.tokenLedger를 넘겨서 로그 파일이 지워져도
+// 누적치가 줄지 않게 함(src/logParser.js getTotalTokens 주석 참고).
+function readTotalTokens() {
+  state.tokenLedger ??= {};
+  return getTotalTokens(state.tokenLedger);
+}
+
+/**
+ * 1회성 보정: tokenLedger(삭제된 로그 파일의 토큰까지 기억하는 장부) 도입 전 저장분.
+ * 그 전엔 로그가 지워지면 누적치가 그냥 줄어들어서, 이미 저장된 기준점들(hatchedAtTotal,
+ * eggStartTotal, tokensSpent 등)이 현재 누적치보다 큰 상태일 수 있다(실제 사례: 라프라스
+ * hatchedAtTotal 5.7억, tokensSpent 10억인데 남은 로그 합계는 1.5억 → 경험치 음수).
+ * 지워진 로그의 정확한 양은 알 수 없으니, "저장된 기준점 중 최댓값까지는 확실히
+ * 쌓였었다"는 하한선으로 archived를 채운다 — 진행률이 실제보다 적게 복구될 수는 있어도
+ * 음수가 되거나 부풀려지진 않음.
+ */
+function migrateTokenLedger() {
+  if (state.tokenLedger) return;
+  state.tokenLedger = {};
+  const logTotal = getTotalTokens(state.tokenLedger);
+
+  const c = state.companion;
+  const refs = [
+    state.tokensSpent || 0,
+    c?.hatchedAtTotal ?? 0,
+    c?.eggStartTotal ?? 0,
+    c?.boostStartTotal ?? 0,
+    ...state.storedCompanions.map((s) => s.hatchedAtTotal ?? 0),
+    ...state.eggBox.map((e) => e.eggStartTotal ?? 0),
+  ];
+  const floor = Math.max(...refs);
+  if (floor > logTotal) {
+    state.tokenLedger.archived += floor - logTotal;
+    state.tokenLedger.high = floor;
+    console.log(`Migrated: token ledger seeded with ${floor - logTotal} tokens from deleted logs (log total ${logTotal} < saved reference ${floor})`);
+  }
+  saveState(app.getPath("userData"), state);
+}
+
 /**
  * 1회성 보정: 도감에 "제대로 안 키운" 기록이 두 가지 경로로 잘못 들어갈 수 있었다.
  * 1) speciesId가 진화해도 안 바뀌던 버그(2a2ab94 이전) — 부화 당시 기본형이 그대로 기록됨
@@ -124,7 +163,7 @@ function fixCorruptedPokedexEntries() {
   const stillValid = [];
   let movedToStorage = 0;
   let renamedInPlace = 0;
-  const nowTotal = getTotalTokens();
+  const nowTotal = readTotalTokens();
 
   for (const entry of state.pokedex) {
     const resolvedId = resolveToGen1Id(entry.speciesId);
@@ -175,7 +214,7 @@ function fixCorruptedCompanion() {
       speciesId: resolvedId,
       stage: 1,
       tier: gen1Data[resolvedId].tier,
-      hatchedAtTotal: getTotalTokens(),
+      hatchedAtTotal: readTotalTokens(),
       isShiny: !!companion.isShiny,
     };
   } else {
@@ -289,7 +328,7 @@ function grantWeeklyTicketIfDue(now) {
 
 function tick() {
   const prevTotalTokens = lastTotalTokens; // 부스트 프리즈 델타 계산용(아래) — 덮어쓰기 전에 떠둠
-  const totalTokens = getTotalTokens();
+  const totalTokens = readTotalTokens();
   lastTotalTokens = totalTokens;
   // prevTotalTokens가 0이면 이 프로세스의 첫 tick(모듈 최상단 초기값 그대로)이라 "직전
   // tick 대비 증가분"이라는 전제 자체가 성립 안 함 — 이 경우 델타를 totalTokens 전체로
@@ -1157,6 +1196,7 @@ if (!app.requestSingleInstanceLock()) {
 function onReady() {
   loadGen1Data();
   state = loadState(app.getPath("userData"));
+  migrateTokenLedger(); // 다른 보정들이 누적치를 읽기 전에 장부부터 맞춰둠
   fixCorruptedPokedexEntries();
   fixCorruptedCompanion();
   migrateMissingTier();

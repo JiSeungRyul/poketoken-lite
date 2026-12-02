@@ -169,11 +169,80 @@ function computeTotalTokens(cutoffIso) {
 }
 
 /**
+ * 파일별 토큰 합계(Map: 경로 → 토큰). 같은 message.id가 여러 파일에 있으면 "가장 최근에
+ * 수정된 파일" 쪽에 귀속시킨다 — Claude Code는 오래된(mtime 기준) 로그부터 지우니까,
+ * 이렇게 해야 옛 파일이 지워질 때 그 파일에 걸려있던 중복 메시지가 남은 파일로 옮겨가며
+ * 두 번 세어지는 일이 없다. scannedRoots: 이번에 실제로 열어본 루트 디렉터리 목록.
+ */
+function scanFileTotals() {
+  const seenMessageIds = new Set();
+  const files = [];
+  const scannedRoots = [];
+  for (const dir of getClaudeProjectsDirs()) {
+    if (!fs.existsSync(dir)) continue;
+    scannedRoots.push(dir);
+    for (const file of findJsonlFiles(dir)) {
+      let mtime = 0;
+      try {
+        mtime = fs.statSync(file).mtimeMs;
+      } catch {}
+      files.push({ file, mtime });
+    }
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+
+  const totals = new Map();
+  const unreadable = new Set();
+  for (const { file } of files) {
+    try {
+      totals.set(file, parseJsonlFile(file, seenMessageIds, null));
+    } catch (err) {
+      unreadable.add(file);
+      console.error(`Failed to parse log: ${file}`, err.message);
+    }
+  }
+  return { totals, unreadable, scannedRoots };
+}
+
+/**
  * 전체 누적 토큰 계산.
  * 1차 MVP는 "전체 누적" 기준으로 성장시킴 (원본처럼 5시간/주간 블록 구분은 안 함).
+ *
+ * ledger({ files: {경로: 토큰}, archived, high })를 주면 "절대 줄지 않는" 누적치를 돌려준다.
+ * 로그를 그냥 매번 합산만 하면, Claude Code가 오래된 세션 로그를 정리(cleanupPeriodDays,
+ * 기본 30일)하거나 사용자가 지울 때 누적치가 확 줄어든다 — 그러면 hatchedAtTotal 같은
+ * 기준점이 현재 누적치보다 커져서 경험치가 음수로 뜨는 버그가 실제로 났음(라프라스:
+ * 기준점 5.7억인데 로그 합계가 1.5억으로 줄어 있었음). 그래서 사라진 파일의 마지막 합계는
+ * archived로 옮겨 계속 세고, 루트 자체가 안 보이는 경우(WSL이 아직 안 떠서 \\wsl$ 접근
+ * 불가 등)나 일시적으로 못 읽은 파일은 "삭제"가 아니라 "잠깐 안 보임"으로 보고 마지막
+ * 기록값을 그대로 유지한다(그걸 archived로 보내면 다시 보일 때 두 번 세어짐).
+ * 마지막으로 high로 단조 증가를 한 번 더 보장(누적치가 줄면 모든 기준점 계산이 깨지므로).
+ * ledger는 제자리에서 갱신되니 호출부가 state에 넣어 저장하면 된다.
  */
-function getTotalTokens() {
-  return computeTotalTokens(null);
+function getTotalTokens(ledger) {
+  const { totals, unreadable, scannedRoots } = scanFileTotals();
+  if (!ledger) return [...totals.values()].reduce((a, b) => a + b, 0);
+
+  ledger.files ??= {};
+  ledger.archived ??= 0;
+  ledger.high ??= 0;
+
+  const nextFiles = {};
+  for (const [file, total] of totals) nextFiles[file] = total;
+  for (const [file, recorded] of Object.entries(ledger.files)) {
+    if (file in nextFiles) continue;
+    const rootScanned = scannedRoots.some((root) => file.startsWith(root));
+    if (!rootScanned || unreadable.has(file) || fs.existsSync(file)) {
+      nextFiles[file] = recorded; // 잠깐 안 보이는 것 — 기록값 유지
+    } else {
+      ledger.archived += recorded; // 실제로 삭제됨 — 그동안 센 토큰은 보존
+    }
+  }
+  ledger.files = nextFiles;
+
+  const total = ledger.archived + Object.values(nextFiles).reduce((a, b) => a + b, 0);
+  ledger.high = Math.max(ledger.high, total);
+  return ledger.high;
 }
 
 // cutoffIso(ISO 8601) 시점까지 누적됐던 총 토큰을 과거 로그에서 재구성.
